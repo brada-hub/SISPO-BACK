@@ -20,8 +20,9 @@ Route::prefix('portal')->group(function () {
     // Get active offers grouped by Sede
     Route::get('/ofertas-activas', [PortalController::class, 'ofertasActivas']);
 
-    // Get requirements for a specific convocatoria
+    // Get requirements for a specific convocatoria or specific oferta (with career overrides)
     Route::get('/requisitos/{convocatoriaId}', [PortalController::class, 'requisitosConvocatoria']);
+    Route::get('/requisitos-oferta/{ofertaId}', [PortalController::class, 'requisitosOferta']);
 
     // Submit application
     Route::post('/postular', [PortalController::class, 'postular']);

@@ -13,6 +13,7 @@ use App\Models\Sede;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 
 class PortalController extends Controller
@@ -21,17 +22,23 @@ class PortalController extends Controller
      * Get active offers grouped by Sede
      * Returns Sedes that have at least one active convocatoria
      */
-    public function ofertasActivas()
+    public function ofertasActivas(Request $request)
     {
         $hoy = now()->toDateString();
+        $convocatoriaId = $request->query('convocatoria_id');
 
         // Get all active offers with their relationships
-        $ofertas = Oferta::with(['sede', 'cargo', 'convocatoria'])
+        $query = Oferta::with(['sede', 'cargo', 'convocatoria'])
             ->whereHas('convocatoria', function ($q) use ($hoy) {
                 $q->where('fecha_inicio', '<=', $hoy)
                   ->where('fecha_cierre', '>=', $hoy);
-            })
-            ->get();
+            });
+
+        if ($convocatoriaId) {
+            $query->where('convocatoria_id', (int) $convocatoriaId);
+        }
+
+        $ofertas = $query->get();
 
         // Group by Sede and filter out those without a valid Sede object
         $grouped = $ofertas->groupBy('sede_id')->map(function ($sedeOfertas, $sedeId) {
@@ -46,15 +53,20 @@ class PortalController extends Controller
                 'id' => $sede->id,
                 'nombre' => $sede->nombre,
                 'departamento' => $this->normalizeDepartamento($sede->departamento),
-                'cargos' => $sedeOfertas->map(function ($oferta) {
+                'cargos' => $sedeOfertas->map(function ($oferta) use ($sede) {
                     if (!$oferta->cargo) {
                         return null;
                     }
                     return [
                         'oferta_id' => $oferta->id,
                         'convocatoria_id' => $oferta->convocatoria_id,
+                        'sede_id' => $sede->id,
+                        'sede_nombre' => $sede->nombre,
                         'cargo_id' => $oferta->cargo_id,
                         'cargo_nombre' => $oferta->cargo->nombre,
+                        'carrera' => $oferta->carrera,
+                        'detalle_requisitos' => $oferta->detalle_requisitos,
+                        'requisitos_config' => $oferta->requisitos_config,
                         'vacantes' => $oferta->vacantes,
                         'convocatoria' => [
                             'id' => $oferta->convocatoria->id,
@@ -110,6 +122,67 @@ class PortalController extends Controller
             ->map(function($req) use ($opcionales) {
                 // Ensure array format is converted to object or formatted properly
                 $req['opcional'] = in_array($req['id'], $opcionales);
+                return $req;
+            })
+            ->values();
+
+        return response()->json($requisitos);
+    }
+
+    /**
+     * Get requirements (Tipos de Documento) resolved for a specific Oferta.
+     * Inherits from Convocatoria and applies per-offer/per-career overrides if configured.
+     */
+    public function requisitosOferta($ofertaId)
+    {
+        $oferta = Oferta::with('convocatoria')->findOrFail($ofertaId);
+        $convocatoria = $oferta->convocatoria;
+
+        $baseIds = $convocatoria->config_requisitos_ids ?? [];
+        $baseOpcionales = $convocatoria->requisitos_opcionales ?? [];
+        $baseAfiche = is_array($convocatoria->requisitos_afiche) ? $convocatoria->requisitos_afiche : [];
+
+        $override = is_array($oferta->requisitos_config) ? $oferta->requisitos_config : null;
+        $hasOverride = $override && !empty($override['enabled']);
+
+        $requisitosIds = $hasOverride && isset($override['requisitos_ids']) && is_array($override['requisitos_ids'])
+            ? $override['requisitos_ids']
+            : $baseIds;
+
+        $opcionales = $hasOverride && isset($override['opcionales']) && is_array($override['opcionales'])
+            ? $override['opcionales']
+            : $baseOpcionales;
+
+        $overrideDescripciones = $hasOverride && isset($override['descripciones']) && is_array($override['descripciones'])
+            ? $override['descripciones']
+            : [];
+
+        if (empty($requisitosIds)) {
+            return response()->json([]);
+        }
+
+        $schemas = collect(\App\Support\MeritSchemaRegistry::all());
+        $requisitos = $schemas->whereIn('id', $requisitosIds)
+            ->map(function ($req) use ($opcionales, $overrideDescripciones, $baseAfiche) {
+                $id = $req['id'];
+                $req['opcional'] = in_array($id, $opcionales);
+
+                $specificDesc = $overrideDescripciones[$id] ?? $overrideDescripciones[(string) $id] ?? null;
+                $baseDesc = $baseAfiche[$id] ?? $baseAfiche[(string) $id] ?? null;
+                if ($baseDesc === 'OCULTAR') {
+                    $baseDesc = null;
+                }
+
+                $effectiveDesc = (is_string($specificDesc) && trim($specificDesc) !== '')
+                    ? trim($specificDesc)
+                    : ((is_string($baseDesc) && trim($baseDesc) !== '') ? trim($baseDesc) : null);
+
+                if ($effectiveDesc) {
+                    $req['descripcion_especifica'] = $effectiveDesc;
+                    $req['descripcion'] = $effectiveDesc;
+                    $req['description'] = $effectiveDesc;
+                }
+
                 return $req;
             })
             ->values();
@@ -281,7 +354,10 @@ class PortalController extends Controller
         // ---------------------------------------------------------
         $archivosWarning = null;
         try {
-            $this->materializarArchivosTemporales($request, $dbData);
+            $failedFiles = $this->materializarArchivosTemporales($request, $dbData);
+            if (!empty($failedFiles)) {
+                $archivosWarning = 'Sus datos de postulación fueron guardados, pero no se pudieron procesar algunos archivos (' . implode(', ', $failedFiles) . '). Por favor verifique o vuelva a adjuntar esos documentos.';
+            }
         } catch (\Throwable $e) {
             $archivosWarning = 'Sus datos de postulación fueron guardados, pero hubo un problema al procesar algunos archivos adjuntos. Por favor, contacte al administrador si sus documentos no aparecen en el sistema.';
             \Log::error('POSTULAR: Error al materializar archivos (postulacion guardada)', [
@@ -373,20 +449,43 @@ class PortalController extends Controller
             if ($request->hasFile('ci_archivo')) {
                 $postulante->ci_archivo_path = $request->file('ci_archivo')->store('postulantes/ci', 'public');
             }
+            $postulacionSnapshot = [];
             if ($request->hasFile('cv_pdf')) {
                 $postulante->cv_pdf_path = $request->file('cv_pdf')->store('postulantes/cv', 'public');
+                $postulacionSnapshot['cv_pdf_path'] = $postulante->cv_pdf_path;
             }
             if ($request->hasFile('carta_postulacion')) {
                 $postulante->carta_postulacion_path = $request->file('carta_postulacion')->store('postulantes/cartas', 'public');
+                $postulacionSnapshot['carta_postulacion_path'] = $postulante->carta_postulacion_path;
             }
             $postulante->save();
 
+            $postulacionIdsForSnapshot = array_filter(array_map('intval', $payload['postulacion_ids'] ?? []));
+            if (!empty($postulacionIdsForSnapshot) && !empty($postulacionSnapshot)) {
+                Postulacion::whereIn('id', $postulacionIdsForSnapshot)
+                    ->where('postulante_id', $postulante->id)
+                    ->update($postulacionSnapshot);
+            }
+
+            $meritosCreated = [];
+            $meritosInput = [];
+            $archivosPorMerito = [];
             foreach ($request->input('meritos', []) as $index => $meritoData) {
                 $merito = PostulanteMerito::where('id', $meritoData['merito_id'] ?? null)
                     ->where('postulante_id', $postulante->id)
                     ->first();
 
-                if (!$merito || !$request->hasFile("meritos.{$index}.archivos")) {
+                if (!$merito) {
+                    continue;
+                }
+
+                $meritosCreated[] = ['id' => $merito->id, 'index' => $index];
+                $meritosInput[$index] = [
+                    'tipo_documento_id' => $merito->tipo_documento_id,
+                    'respuestas' => $merito->respuestas ?? [],
+                ];
+
+                if (!$request->hasFile("meritos.{$index}.archivos")) {
                     continue;
                 }
 
@@ -399,7 +498,12 @@ class PortalController extends Controller
                         ],
                         ['archivo_path' => $path]
                     );
+                    $archivosPorMerito[$merito->id][$configId] = $path;
                 }
+            }
+
+            if (!empty($meritosCreated)) {
+                $this->sincronizarMeritosNormalizados($postulante, $meritosCreated, $meritosInput, $archivosPorMerito);
             }
 
             $postulacionIds = array_filter(array_map('intval', $payload['postulacion_ids'] ?? []));
@@ -459,78 +563,110 @@ class PortalController extends Controller
         ])->header('X-SISPO-Store-Time-Ms', (string) $elapsedMs);
     }
 
-    private function materializarArchivosTemporales(Request $request, array $dbData): void
+    private function materializarArchivosTemporales(Request $request, array $dbData): array
     {
         $postulante = $dbData['postulante'];
         $start = microtime(true);
-        $archivosMaterializados = []; // Track files moved, to clean up on partial failure
+        $archivosMaterializados = [];
+        $failedFiles = [];
 
-        try {
-            DB::transaction(function () use ($request, $postulante, $dbData, &$archivosMaterializados) {
-                $personalTokens = $request->input('archivo_tokens', []);
-                $personalTargets = [
-                    'foto_perfil'        => ['column' => 'foto_perfil_path',       'dir' => 'postulantes/fotos'],
-                    'ci_archivo'         => ['column' => 'ci_archivo_path',        'dir' => 'postulantes/ci'],
-                    'cv_pdf'             => ['column' => 'cv_pdf_path',            'dir' => 'postulantes/cv'],
-                    'carta_postulacion'  => ['column' => 'carta_postulacion_path', 'dir' => 'postulantes/cartas'],
-                ];
+        $personalTokens = $request->input('archivo_tokens', []);
+        $personalTargets = [
+            'foto_perfil'        => ['column' => 'foto_perfil_path',       'dir' => 'postulantes/fotos',  'label' => 'Fotografía'],
+            'ci_archivo'         => ['column' => 'ci_archivo_path',        'dir' => 'postulantes/ci',     'label' => 'Documento de identidad'],
+            'cv_pdf'             => ['column' => 'cv_pdf_path',            'dir' => 'postulantes/cv',     'label' => 'Curriculum Vitae'],
+            'carta_postulacion'  => ['column' => 'carta_postulacion_path', 'dir' => 'postulantes/cartas', 'label' => 'Carta de postulación'],
+        ];
 
-                foreach ($personalTargets as $field => $target) {
-                    if (empty($personalTokens[$field])) continue;
+        // 1. Materializar archivos personales de forma independiente (si falla uno, no borra el resto)
+        $postulacionSnapshot = [];
+        foreach ($personalTargets as $field => $target) {
+            if (empty($personalTokens[$field])) continue;
 
-                    $path = $this->moverArchivoTemporal($personalTokens[$field], $target['dir']);
-                    $archivosMaterializados[] = $path;
-                    $postulante->{$target['column']} = $path;
+            try {
+                $path = $this->moverArchivoTemporal($personalTokens[$field], $target['dir']);
+                $archivosMaterializados[] = $path;
+                $postulante->{$target['column']} = $path;
+                if ($field === 'cv_pdf') {
+                    $postulacionSnapshot['cv_pdf_path'] = $path;
+                } elseif ($field === 'carta_postulacion') {
+                    $postulacionSnapshot['carta_postulacion_path'] = $path;
                 }
-                $postulante->save();
+            } catch (\Throwable $e) {
+                $failedFiles[] = $target['label'];
+                \Log::warning('POSTULAR: Falló materialización de archivo personal', [
+                    'postulante_id' => $postulante->id,
+                    'field' => $field,
+                    'error' => $e->getMessage(),
+                ]);
+            }
+        }
+        $postulante->save();
 
-                $meritosInput = $request->input('meritos', []);
-                $archivosPorMerito = [];
-                foreach ($dbData['meritosCreated'] as $mInfo) {
-                    $index = $mInfo['index'];
-                    $tokens = $meritosInput[$index]['archivo_tokens'] ?? [];
+        // Guardar snapshot de CV y carta directamente en cada Postulacion (evita sobrescritura futura)
+        if (!empty($postulacionSnapshot) && !empty($dbData['postulacionIds'])) {
+            Postulacion::whereIn('id', $dbData['postulacionIds'])
+                ->where('postulante_id', $postulante->id)
+                ->update($postulacionSnapshot);
+        }
 
-                    foreach ($tokens as $configId => $token) {
-                        if (!$token) continue;
+        // 2. Materializar archivos de méritos de forma independiente
+        $meritosInput = $request->input('meritos', []);
+        $archivosPorMerito = [];
+        foreach ($dbData['meritosCreated'] as $mInfo) {
+            $index = $mInfo['index'];
+            $tokens = $meritosInput[$index]['archivo_tokens'] ?? [];
 
-                        $path = $this->moverArchivoTemporal($token, "postulantes/meritos/{$postulante->id}");
-                        $archivosMaterializados[] = $path;
-                        MeritoArchivo::updateOrCreate(
-                            ['merito_id' => $mInfo['id'], 'config_archivo_id' => $configId],
-                            ['archivo_path' => $path]
-                        );
-                        $archivosPorMerito[$mInfo['id']][$configId] = $path;
-                    }
-                }
+            foreach ($tokens as $configId => $token) {
+                if (!$token) continue;
 
-                // Sincronizar inmediatamente a tablas normalizadas para el expediente
-                $this->sincronizarMeritosNormalizados($postulante, $dbData['meritosCreated'], $meritosInput, $archivosPorMerito);
-
-                Postulacion::whereIn('id', $dbData['postulacionIds'])
-                    ->where('postulante_id', $postulante->id)
-                    ->where('estado', 'pendiente_archivos')
-                    ->update(['estado' => 'enviada']);
-            });
-        } catch (\Throwable $e) {
-            // Limpiar archivos que ya fueron movidos antes del fallo (evitar archivos huérfanos)
-            foreach ($archivosMaterializados as $path) {
                 try {
-                    Storage::disk('public')->delete($path);
-                } catch (\Throwable $cleanupEx) {
-                    \Log::warning('POSTULAR: No se pudo limpiar archivo tras fallo de materialización', [
-                        'path' => $path,
-                        'error' => $cleanupEx->getMessage(),
+                    $path = $this->moverArchivoTemporal($token, "postulantes/meritos/{$postulante->id}");
+                    $archivosMaterializados[] = $path;
+                    MeritoArchivo::updateOrCreate(
+                        ['merito_id' => $mInfo['id'], 'config_archivo_id' => $configId],
+                        ['archivo_path' => $path]
+                    );
+                    $archivosPorMerito[$mInfo['id']][$configId] = $path;
+                } catch (\Throwable $e) {
+                    $failedFiles[] = "Respaldo mérito #{$mInfo['id']} ({$configId})";
+                    \Log::warning('POSTULAR: Falló materialización de archivo de mérito', [
+                        'postulante_id' => $postulante->id,
+                        'merito_id' => $mInfo['id'],
+                        'config_id' => $configId,
+                        'error' => $e->getMessage(),
                     ]);
                 }
             }
-            throw $e; // Re-throw para que el caller (postular) lo atrape con su try-catch
+        }
+
+        // 3. Sincronizar inmediatamente a tablas normalizadas (aislado para nunca perder archivos ya guardados)
+        try {
+            $this->sincronizarMeritosNormalizados($postulante, $dbData['meritosCreated'], $meritosInput, $archivosPorMerito);
+        } catch (\Throwable $e) {
+            \Log::error('POSTULAR: Error al sincronizar méritos normalizados (archivos preservados)', [
+                'postulante_id' => $postulante->id,
+                'error' => $e->getMessage(),
+            ]);
+        }
+
+        // 4. Actualizar estado de postulaciones si no falló un documento crítico (CV)
+        $cvFailed = in_array('Curriculum Vitae', $failedFiles, true);
+        if (!$cvFailed) {
+            Postulacion::whereIn('id', $dbData['postulacionIds'])
+                ->where('postulante_id', $postulante->id)
+                ->where('estado', 'pendiente_archivos')
+                ->update(['estado' => 'enviada']);
         }
 
         \Log::info('POSTULAR: Archivos temporales materializados', [
             'postulante_id' => $postulante->id,
             'total_archivos' => count($archivosMaterializados),
+            'failed_files' => $failedFiles,
             'elapsed' => round((microtime(true) - $start) * 1000) . 'ms',
         ]);
+
+        return $failedFiles;
     }
 
     private function moverArchivoTemporal(string $token, string $targetDir): string
@@ -580,7 +716,7 @@ class PortalController extends Controller
             // Si no hay respuestas y no hay archivos, no crear fila vacía
             $hasResponses = is_array($respuestas) && count(array_filter($respuestas, fn($v) => $v !== null && $v !== '')) > 0;
             $hasFiles = count($archivos) > 0;
-            if (!$hasResponses && !hasFiles) {
+            if (!$hasResponses && !$hasFiles) {
                 continue;
             }
 

@@ -267,9 +267,12 @@ class PostulacionController extends Controller
                 }
             }
 
-            // Group by Sede and Cargo
+            // Group by Sede, Cargo and Carrera (if present)
             $grouped = $postulaciones->groupBy(function($item) {
-                return strtoupper($item->oferta->sede->nombre ?? 'SEDE NO DEFINIDA') . ' - ' . strtoupper($item->oferta->cargo->nombre ?? 'CARGO NO DEFINIDO');
+                $sede = strtoupper($item->oferta->sede->nombre ?? 'SEDE NO DEFINIDA');
+                $cargo = strtoupper($item->oferta->cargo->nombre ?? 'CARGO NO DEFINIDO');
+                $carrera = !empty($item->oferta->carrera) ? ' - ' . strtoupper(trim($item->oferta->carrera)) : '';
+                return "{$sede} - {$cargo}{$carrera}";
             })->sortKeys();
 
             $spreadsheet = new Spreadsheet();
@@ -291,6 +294,7 @@ class PostulacionController extends Controller
             $coreHeaders = [
                 'NO.',
                 'ESTADO',
+                'CARRERA / ÁREA',
                 'POSTULANTE',
                 'CI',
                 'CELULAR',
@@ -376,9 +380,9 @@ class PostulacionController extends Controller
                     $posList = [];
                     if ($post && $post->formacionesPostgrado && count($post->formacionesPostgrado) > 0) {
                         foreach ($post->formacionesPostgrado as $idx => $pos) {
-                            $tipo = $pos->tipo_postgrado ?? 'POSTGRADO';
-                            $tit = $pos->titulo_postgrado ?? 'TÍTULO';
-                            $univ = $pos->universidad ?? '';
+                            $tipo = $pos->tipo_posgrado_raw ?? $pos->tipo_postgrado ?? 'POSTGRADO';
+                            $tit = $pos->nombre_programa ?? $pos->titulo_postgrado ?? 'TÍTULO';
+                            $univ = $pos->institucion ?? $pos->universidad ?? '';
                             $posList[] = "[" . ($idx + 1) . "] {$tipo}: {$tit} | {$univ}";
                         }
                     }
@@ -400,9 +404,9 @@ class PostulacionController extends Controller
                     $docList = [];
                     if ($post && $post->experienciasDocencia && count($post->experienciasDocencia) > 0) {
                         foreach ($post->experienciasDocencia as $idx => $doc) {
-                            $asig = $doc->asignatura ?? 'ASIGNATURA';
+                            $asig = $doc->asignaturas ?? $doc->asignatura ?? 'ASIGNATURA';
                             $univ = $doc->universidad ?? '';
-                            $tipo = $doc->tipo_docencia ?? '';
+                            $tipo = $doc->carrera_raw ?? $doc->tipo_docencia ?? '';
                             $docList[] = "[" . ($idx + 1) . "] {$asig} | {$univ} | {$tipo}";
                         }
                     }
@@ -412,8 +416,8 @@ class PostulacionController extends Controller
                     $expList = [];
                     if ($post && $post->experienciasProfesionales && count($post->experienciasProfesionales) > 0) {
                         foreach ($post->experienciasProfesionales as $idx => $exp) {
-                            $carg = $exp->cargo_desempenado ?? 'CARGO';
-                            $inst = $exp->institucion_empresa ?? '';
+                            $carg = $exp->cargo_raw ?? $exp->cargo_desempenado ?? 'CARGO';
+                            $inst = $exp->empresa ?? $exp->institucion_empresa ?? '';
                             $expList[] = "[" . ($idx + 1) . "] {$carg} | {$inst}";
                         }
                     }
@@ -424,8 +428,9 @@ class PostulacionController extends Controller
                     if ($post && $post->capacitaciones && count($post->capacitaciones) > 0) {
                         foreach ($post->capacitaciones as $idx => $cap) {
                             $nom = $cap->nombre_curso ?? 'CURSO';
-                            $inst = $cap->institucion ?? '';
-                            $hrs = $cap->horas_academicas ? "({$cap->horas_academicas} hrs)" : '';
+                            $inst = $cap->institucion_organizadora ?? $cap->institucion ?? '';
+                            $hrsVal = $cap->carga_horaria ?? $cap->horas_academicas ?? null;
+                            $hrs = $hrsVal ? "({$hrsVal} hrs)" : '';
                             $capList[] = "[" . ($idx + 1) . "] {$nom} | {$inst} {$hrs}";
                         }
                     }
@@ -435,8 +440,8 @@ class PostulacionController extends Controller
                     $prodList = [];
                     if ($post && $post->produccionesIntelectuales && count($post->produccionesIntelectuales) > 0) {
                         foreach ($post->produccionesIntelectuales as $idx => $prod) {
-                            $tipo = $prod->tipo_produccion ?? 'PUBLICACIÓN';
-                            $tit = $prod->titulo_obra ?? 'TÍTULO';
+                            $tipo = $prod->tipo_produccion_raw ?? $prod->tipo_produccion ?? 'PUBLICACIÓN';
+                            $tit = $prod->titulo ?? $prod->titulo_obra ?? 'TÍTULO';
                             $prodList[] = "[" . ($idx + 1) . "] {$tipo}: {$tit}";
                         }
                     }
@@ -446,7 +451,7 @@ class PostulacionController extends Controller
                     $recList = [];
                     if ($post && $post->reconocimientos && count($post->reconocimientos) > 0) {
                         foreach ($post->reconocimientos as $idx => $rec) {
-                            $desc = $rec->descripcion_reconocimiento ?? 'DISTINCIÓN';
+                            $desc = $rec->titulo_reconocimiento ?? $rec->descripcion_reconocimiento ?? 'DISTINCIÓN';
                             $inst = $rec->institucion_otorgante ?? '';
                             $recList[] = "[" . ($idx + 1) . "] {$desc} | {$inst}";
                         }
@@ -472,6 +477,7 @@ class PostulacionController extends Controller
                     $dataRow = [
                         $counter++,
                         $estadoStr,
+                        strtoupper($p->oferta->carrera ?? '-'),
                         strtoupper(($post->nombres ?? '') . ' ' . ($post->apellidos ?? '')),
                         $post->ci ?? '-',
                         $post->celular ?? '-',
@@ -511,8 +517,8 @@ class PostulacionController extends Controller
 
                     $sheet->fromArray([$dataRow], null, 'A' . $currentRow);
 
-                    // Formatting for numeric Pretension (column 8)
-                    $pretCol = Coordinate::stringFromColumnIndex(8);
+                    // Formatting for numeric Pretension (column 9)
+                    $pretCol = Coordinate::stringFromColumnIndex(9);
                     $sheet->getStyle("{$pretCol}{$currentRow}")->getNumberFormat()->setFormatCode('#,##0');
 
                     $sheet->getStyle("A{$currentRow}:{$lastColLetter}{$currentRow}")->applyFromArray([

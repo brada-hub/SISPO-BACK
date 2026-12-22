@@ -12,7 +12,14 @@ class Oferta extends Model
         'convocatoria_id',
         'sede_id',
         'cargo_id',
+        'carrera',
+        'detalle_requisitos',
+        'requisitos_config',
         'vacantes',
+    ];
+
+    protected $casts = [
+        'requisitos_config' => 'array',
     ];
 
     public function convocatoria()

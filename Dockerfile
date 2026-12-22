@@ -50,7 +50,8 @@ COPY . .
 RUN rm -f bootstrap/cache/*.php \
     && composer dump-autoload --optimize --no-dev --no-scripts
 
-# Configurar Nginx, Supervisor y Entrypoint
+# Configurar Nginx, PHP, Supervisor y Entrypoint
+COPY docker/php.ini /usr/local/etc/php/conf.d/99-sispo-uploads.ini
 COPY docker/nginx.conf /etc/nginx/http.d/default.conf
 COPY docker/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh

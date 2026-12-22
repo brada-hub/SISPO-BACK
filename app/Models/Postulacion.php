@@ -14,6 +14,8 @@ class Postulacion extends Model
         'oferta_id',
         'pretension_salarial',
         'porque_cargo',
+        'cv_pdf_path',
+        'carta_postulacion_path',
         'estado',
         'fecha_postulacion',
     ];

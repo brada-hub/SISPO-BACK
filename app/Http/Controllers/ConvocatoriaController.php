@@ -29,7 +29,22 @@ class ConvocatoriaController extends Controller
                 $q->whereIn('sede_id', $allowedSedes);
             }
             $q->with(['sede', 'cargo']);
-        }])->get();
+        }])
+        ->withCount([
+            'postulaciones',
+            'postulaciones as evaluados_count' => function ($q) {
+                $q->whereHas('evaluacion');
+            },
+            'postulaciones as aptos_count' => function ($q) {
+                $q->whereIn('postulaciones.estado', ['validada', 'seleccionado']);
+            },
+            'postulaciones as pendientes_count' => function ($q) {
+                $q->whereIn('postulaciones.estado', ['enviada', 'pendiente_archivos', 'en_revision']);
+            },
+        ])
+        ->orderByDesc('created_at')
+        ->orderByDesc('id')
+        ->get();
     }
 
     /**
@@ -42,6 +57,8 @@ class ConvocatoriaController extends Controller
         return Convocatoria::with(['ofertas.sede', 'ofertas.cargo'])
             ->where('fecha_inicio', '<=', $hoy)
             ->where('fecha_cierre', '>=', $hoy)
+            ->orderByDesc('created_at')
+            ->orderByDesc('id')
             ->get();
     }
 
@@ -62,6 +79,10 @@ class ConvocatoriaController extends Controller
             'ofertas' => 'required|array|min:1',
             'ofertas.*.sede_id' => 'required|exists:sedes,id',
             'ofertas.*.cargo_id' => 'required|exists:cargos,id',
+            'ofertas.*.carrera' => 'nullable|string|max:255',
+            'ofertas.*.detalle_requisitos' => 'nullable|string',
+            'ofertas.*.requisitos_config' => 'nullable|array',
+            'ofertas.*.vacantes' => 'nullable|integer|min:1',
             'estado' => 'nullable|string|in:draft,reviewing,published,archived,closed',
             'score_profile_id' => 'nullable|integer',
         ]);
@@ -96,6 +117,9 @@ class ConvocatoriaController extends Controller
                     'convocatoria_id' => $convocatoria->id,
                     'sede_id' => $o['sede_id'],
                     'cargo_id' => $o['cargo_id'],
+                    'carrera' => isset($o['carrera']) && trim((string) $o['carrera']) !== '' ? trim((string) $o['carrera']) : null,
+                    'detalle_requisitos' => isset($o['detalle_requisitos']) && trim((string) $o['detalle_requisitos']) !== '' ? trim((string) $o['detalle_requisitos']) : null,
+                    'requisitos_config' => !empty($o['requisitos_config']) && is_array($o['requisitos_config']) ? $o['requisitos_config'] : null,
                     'vacantes' => $o['vacantes'] ?? 1,
                 ]);
             }
@@ -153,6 +177,10 @@ class ConvocatoriaController extends Controller
                 'ofertas' => 'required|array|min:1',
                 'ofertas.*.sede_id' => 'required|exists:sedes,id',
                 'ofertas.*.cargo_id' => 'required|exists:cargos,id',
+                'ofertas.*.carrera' => 'nullable|string|max:255',
+                'ofertas.*.detalle_requisitos' => 'nullable|string',
+                'ofertas.*.requisitos_config' => 'nullable|array',
+                'ofertas.*.vacantes' => 'nullable|integer|min:1',
                 'estado' => 'nullable|string|in:draft,reviewing,published,archived,closed',
                 'score_profile_id' => 'nullable|integer',
                 'restore_version_index' => 'nullable|integer',
@@ -225,18 +253,32 @@ class ConvocatoriaController extends Controller
                 $keptOfertaIds = [];
 
                 foreach ($validated['ofertas'] as $o) {
-                    $oferta = $existingOfertas->firstWhere(function ($val) use ($o) {
-                        return $val->sede_id == $o['sede_id'] && $val->cargo_id == $o['cargo_id'];
+                    $carreraVal = isset($o['carrera']) && trim((string) $o['carrera']) !== '' ? trim((string) $o['carrera']) : null;
+                    $oferta = $existingOfertas->first(function ($val) use ($o, $carreraVal, $keptOfertaIds) {
+                        return !in_array($val->id, $keptOfertaIds, true)
+                            && (int) $val->sede_id === (int) $o['sede_id']
+                            && (int) $val->cargo_id === (int) $o['cargo_id']
+                            && ($val->carrera ?? null) === $carreraVal;
                     });
 
+                    $detalleVal = isset($o['detalle_requisitos']) && trim((string) $o['detalle_requisitos']) !== '' ? trim((string) $o['detalle_requisitos']) : null;
+                    $reqConfigVal = !empty($o['requisitos_config']) && is_array($o['requisitos_config']) ? $o['requisitos_config'] : null;
                     if ($oferta) {
-                        $oferta->update(['vacantes' => $o['vacantes'] ?? 1]);
+                        $oferta->update([
+                            'carrera' => $carreraVal,
+                            'detalle_requisitos' => $detalleVal,
+                            'requisitos_config' => $reqConfigVal,
+                            'vacantes' => $o['vacantes'] ?? 1,
+                        ]);
                         $keptOfertaIds[] = $oferta->id;
                     } else {
                         $newOferta = Oferta::create([
                             'convocatoria_id' => $convocatoria->id,
                             'sede_id' => $o['sede_id'],
                             'cargo_id' => $o['cargo_id'],
+                            'carrera' => $carreraVal,
+                            'detalle_requisitos' => $detalleVal,
+                            'requisitos_config' => $reqConfigVal,
                             'vacantes' => $o['vacantes'] ?? 1,
                         ]);
                         $keptOfertaIds[] = $newOferta->id;
